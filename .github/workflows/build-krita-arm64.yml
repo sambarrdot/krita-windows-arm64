@@ -57,8 +57,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $bundleBin = (Resolve-Path "stage/krita-arm64/bin").Path
+          $bundleRoot = (Resolve-Path "stage/krita-arm64").Path
+          $bundleBin = Join-Path $bundleRoot "bin"
           $kritaExe = Join-Path $bundleBin "krita.exe"
+          $kritaCom = Join-Path $bundleBin "krita.com"
+          $target = if (Test-Path $kritaCom) { $kritaCom } else { $kritaExe }
 
           if (-not (Test-Path $kritaExe)) {
             throw "krita.exe not found at $kritaExe"
@@ -67,12 +70,38 @@ jobs:
           # Strip MSYS2 from PATH so we verify zero external DLL dependencies
           $env:PATH = "$bundleBin;C:\Windows\System32;C:\Windows"
           $env:QT_QPA_PLATFORM = "offscreen"
+          $env:XDG_DATA_DIRS = Join-Path $bundleRoot "share"
 
-          Write-Host "Running native ARM64 smoke test: $kritaExe --version"
-          $output = & $kritaExe --version 2>&1
-          Write-Host $output
-          if ($LASTEXITCODE -ne 0) {
-            throw "krita.exe --version exited with code $LASTEXITCODE"
+          $stdoutLog = Join-Path $env:RUNNER_TEMP "krita_stdout.txt"
+          $stderrLog = Join-Path $env:RUNNER_TEMP "krita_stderr.txt"
+
+          Write-Host "Running native ARM64 smoke test: $target --version"
+          $proc = Start-Process -FilePath $target `
+            -ArgumentList "--version" `
+            -NoNewWindow `
+            -PassThru `
+            -RedirectStandardOutput $stdoutLog `
+            -RedirectStandardError $stderrLog
+
+          if (-not $proc.WaitForExit(30000)) {
+            $proc.Kill()
+            throw "$target --version timed out after 30s"
+          }
+
+          if (Test-Path $stdoutLog) {
+            Write-Host "--- stdout ---"
+            Get-Content $stdoutLog | Write-Host
+          }
+          if (Test-Path $stderrLog) {
+            Write-Host "--- stderr ---"
+            Get-Content $stderrLog | Write-Host
+          }
+
+          $code = $proc.ExitCode
+          $hex = "0x{0:X8}" -f ($code -band 0xFFFFFFFF)
+          Write-Host "Exit code: $code ($hex)"
+          if ($code -ne 0) {
+            throw "$target --version exited with code $code ($hex)"
           }
 
       - name: Create portable ZIP and SHA256 checksum
