@@ -1,0 +1,5 @@
+dist/
+stage/
+*.zip
+__pycache__/
+*.pyc

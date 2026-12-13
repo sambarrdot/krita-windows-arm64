@@ -1,0 +1,137 @@
+name: Build Krita for Windows ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_ffmpeg:
+        description: "Bundle FFmpeg (for animation export)"
+        type: boolean
+        default: true
+      publish_release:
+        description: "Publish a GitHub Release with the portable ZIP"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package-windows-arm64:
+    name: Package Native Windows ARM64 Portable Krita
+    runs-on: windows-11-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 (CLANGARM64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          update: true
+          pacboy: >-
+            krita:p
+            python:p
+            breeze-icons:p
+            ${{ inputs.include_ffmpeg != false && 'ffmpeg:p' || '' }}
+
+      - name: Bundle self-contained portable Krita (ARM64)
+        id: bundle
+        shell: msys2 {0}
+        env:
+          INCLUDE_FFMPEG: ${{ inputs.include_ffmpeg != false && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=""
+          if [ "$INCLUDE_FFMPEG" != "1" ]; then
+            EXTRA_ARGS="--no-ffmpeg"
+          fi
+          python3 scripts/bundle_krita.py \
+            --output-dir "$(cygpath -w "$PWD/stage/krita-arm64")" \
+            $EXTRA_ARGS
+
+      - name: Smoke test portable bundle (isolated PATH on native ARM64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundleBin = (Resolve-Path "stage/krita-arm64/bin").Path
+          $kritaExe = Join-Path $bundleBin "krita.exe"
+
+          if (-not (Test-Path $kritaExe)) {
+            throw "krita.exe not found at $kritaExe"
+          }
+
+          # Strip MSYS2 from PATH so we verify zero external DLL dependencies
+          $env:PATH = "$bundleBin;C:\Windows\System32;C:\Windows"
+          $env:QT_QPA_PLATFORM = "offscreen"
+
+          Write-Host "Running native ARM64 smoke test: $kritaExe --version"
+          $output = & $kritaExe --version 2>&1
+          Write-Host $output
+          if ($LASTEXITCODE -ne 0) {
+            throw "krita.exe --version exited with code $LASTEXITCODE"
+          }
+
+      - name: Create portable ZIP and SHA256 checksum
+        id: archive
+        shell: pwsh
+        env:
+          KRITA_VERSION: ${{ steps.bundle.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+
+          $safeVersion = ($env:KRITA_VERSION -replace '[^0-9A-Za-z._-]', '_')
+          $zipName = "krita-$safeVersion-windows-arm64-portable.zip"
+          $zipPath = Join-Path "dist" $zipName
+
+          # Use 7z if available (much faster & smaller than Compress-Archive), else fallback
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            & 7z a -tzip -mx=5 $zipPath "stage/krita-arm64/*"
+          } else {
+            Compress-Archive -Path "stage/krita-arm64/*" -DestinationPath $zipPath -CompressionLevel Optimal
+          }
+
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Out-File -Encoding ascii -FilePath "dist/SHA256SUMS.txt"
+
+          $sizeMB = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
+          Write-Host "Created $zipPath ($sizeMB MB)"
+          Write-Host "SHA256: $hash"
+
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload portable build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: krita-${{ steps.bundle.outputs.version }}-windows-arm64-portable
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('krita-arm64-{0}', steps.bundle.outputs.version) }}
+          name: Krita ${{ steps.bundle.outputs.version }} (Windows ARM64 Portable)
+          body: |
+            Native **Windows on ARM64 (WoA)** portable build of Krita packaged via MSYS2 `CLANGARM64` on GitHub's native `windows-11-arm` runner.
+
+            ### Details
+            - **Krita version:** `${{ steps.bundle.outputs.version }}`
+            - **Architecture:** ARM64 (`aarch64` / COFF `0xAA64`)
+            - **Qt version:** Qt${{ steps.bundle.outputs.qt_major }}
+            - **FFmpeg bundled:** `${{ inputs.include_ffmpeg != false }}`
+
+            ### How to run
+            1. Download `${{ steps.archive.outputs.zip_name }}` and extract it anywhere.
+            2. Double-click **`Launch Krita.bat`** (or **`Launch Krita (Portable Config).bat`** to keep settings inside the extracted folder).
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
